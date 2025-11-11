@@ -1,0 +1,412 @@
+"""
+Training script for DJ Highlight Model
+Includes BF16 mixed precision, gradient clipping, and early stopping
+"""
+
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader
+from torch.cuda.amp import autocast, GradScaler
+from torch.utils.tensorboard import SummaryWriter
+import os
+import sys
+import time
+from typing import Dict, Optional
+
+# Add parent directory to path
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from models.full_model import DJHighlightModel
+from models.detection_head import compute_detection_loss
+from evaluation.metrics import evaluate_batch, MetricsTracker
+from data.django_loader import load_training_data, create_splits
+from data.dataset import DJHighlightDataset, collate_fn
+
+
+class Trainer:
+    """
+    Trainer for DJ Highlight Model
+
+    Args:
+        model: DJ Highlight Model
+        train_loader: Training data loader
+        val_loader: Validation data loader
+        lr: Learning rate
+        weight_decay: Weight decay for AdamW
+        device: Training device
+        use_amp: Use automatic mixed precision (BF16)
+        log_dir: Directory for tensorboard logs
+        checkpoint_dir: Directory for model checkpoints
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        train_loader: DataLoader,
+        val_loader: DataLoader,
+        lr: float = 1e-4,
+        weight_decay: float = 1e-4,
+        device: str = 'cuda',
+        use_amp: bool = True,
+        log_dir: str = 'logs',
+        checkpoint_dir: str = 'checkpoints'
+    ):
+        self.model = model.to(device)
+        self.train_loader = train_loader
+        self.val_loader = val_loader
+        self.device = device
+        self.use_amp = use_amp
+
+        # Optimizer
+        self.optimizer = torch.optim.AdamW(
+            model.parameters(),
+            lr=lr,
+            weight_decay=weight_decay
+        )
+
+        # Learning rate scheduler (cosine annealing)
+        self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            self.optimizer,
+            T_max=50,
+            eta_min=1e-6
+        )
+
+        # Mixed precision scaler
+        if use_amp:
+            self.scaler = GradScaler()
+        else:
+            self.scaler = None
+
+        # Logging
+        os.makedirs(log_dir, exist_ok=True)
+        os.makedirs(checkpoint_dir, exist_ok=True)
+
+        self.writer = SummaryWriter(log_dir)
+        self.checkpoint_dir = checkpoint_dir
+
+        # Training state
+        self.epoch = 0
+        self.global_step = 0
+        self.best_val_map = 0.0
+        self.patience_counter = 0
+
+    def train_epoch(self) -> Dict[str, float]:
+        """Train for one epoch"""
+        self.model.train()
+
+        epoch_losses = {
+            'total': [],
+            'localization': [],
+            'saliency': [],
+            'giou': [],
+            'width_prior': []
+        }
+
+        for batch_idx, batch in enumerate(self.train_loader):
+            # Move to device
+            video = batch['video'].to(self.device)
+            audio = batch['audio'].to(self.device)
+            targets = batch['targets']
+
+            # Forward pass with mixed precision
+            self.optimizer.zero_grad()
+
+            if self.use_amp:
+                with autocast(dtype=torch.bfloat16):
+                    predictions = self.model(video, audio)
+                    loss, loss_dict = compute_detection_loss(predictions, targets)
+
+                # Backward pass
+                self.scaler.scale(loss).backward()
+
+                # Gradient clipping
+                self.scaler.unscale_(self.optimizer)
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+
+                # Optimizer step
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+            else:
+                predictions = self.model(video, audio)
+                loss, loss_dict = compute_detection_loss(predictions, targets)
+
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+                self.optimizer.step()
+
+            # Log losses
+            for key, value in loss_dict.items():
+                if key in epoch_losses:
+                    epoch_losses[key].append(value)
+
+            # Log to tensorboard
+            if batch_idx % 10 == 0:
+                self.writer.add_scalar('train/loss', loss.item(), self.global_step)
+                for key, value in loss_dict.items():
+                    if key != 'total':
+                        self.writer.add_scalar(f'train/{key}', value, self.global_step)
+
+            self.global_step += 1
+
+            # Print progress
+            if batch_idx % 10 == 0:
+                print(f"  Batch {batch_idx}/{len(self.train_loader)}: Loss = {loss.item():.4f}")
+
+        # Average epoch losses
+        epoch_metrics = {}
+        for key, values in epoch_losses.items():
+            if values:
+                epoch_metrics[f'train_{key}'] = sum(values) / len(values)
+
+        return epoch_metrics
+
+    @torch.no_grad()
+    def validate(self) -> Dict[str, float]:
+        """Validate on validation set"""
+        self.model.eval()
+
+        metrics_tracker = MetricsTracker()
+        val_losses = []
+
+        for batch in self.val_loader:
+            # Move to device
+            video = batch['video'].to(self.device)
+            audio = batch['audio'].to(self.device)
+            targets = batch['targets']
+
+            # Forward pass
+            if self.use_amp:
+                with autocast(dtype=torch.bfloat16):
+                    predictions = self.model(video, audio)
+                    loss, loss_dict = compute_detection_loss(predictions, targets)
+            else:
+                predictions = self.model(video, audio)
+                loss, loss_dict = compute_detection_loss(predictions, targets)
+
+            val_losses.append(loss.item())
+
+            # Calculate evaluation metrics
+            batch_metrics = evaluate_batch(predictions, targets)
+            metrics_tracker.update(batch_metrics)
+
+        # Average metrics
+        val_metrics = metrics_tracker.get_average()
+        val_metrics['val_loss'] = sum(val_losses) / len(val_losses) if val_losses else 0.0
+
+        return val_metrics
+
+    def train(
+        self,
+        num_epochs: int = 50,
+        patience: int = 10,
+        min_delta: float = 0.001
+    ):
+        """
+        Train the model
+
+        Args:
+            num_epochs: Maximum number of epochs
+            patience: Early stopping patience
+            min_delta: Minimum improvement for early stopping
+        """
+        print("\n" + "="*60)
+        print("STARTING TRAINING")
+        print("="*60)
+        print(f"Device: {self.device}")
+        print(f"Mixed Precision: {self.use_amp} (BF16)")
+        print(f"Train batches: {len(self.train_loader)}")
+        print(f"Val batches: {len(self.val_loader)}")
+        print(f"Epochs: {num_epochs}")
+        print(f"Early stopping patience: {patience}")
+        print("="*60)
+
+        for epoch in range(num_epochs):
+            self.epoch = epoch
+            epoch_start = time.time()
+
+            print(f"\n{'='*60}")
+            print(f"Epoch {epoch+1}/{num_epochs}")
+            print(f"{'='*60}")
+
+            # Train
+            train_metrics = self.train_epoch()
+
+            # Validate
+            print("\nValidating...")
+            val_metrics = self.validate()
+
+            epoch_time = time.time() - epoch_start
+
+            # Print metrics
+            print(f"\n{'='*60}")
+            print(f"Epoch {epoch+1} Summary ({epoch_time:.1f}s)")
+            print(f"{'='*60}")
+            print("Training:")
+            for key, value in train_metrics.items():
+                print(f"  {key}: {value:.4f}")
+
+            print("\nValidation:")
+            for key, value in val_metrics.items():
+                print(f"  {key}: {value:.4f}")
+
+            # Log to tensorboard
+            for key, value in val_metrics.items():
+                self.writer.add_scalar(f'val/{key}', value, epoch)
+
+            self.writer.add_scalar('lr', self.optimizer.param_groups[0]['lr'], epoch)
+
+            # Early stopping check
+            val_map = val_metrics.get('mAP@0.5', 0.0)
+
+            if val_map > self.best_val_map + min_delta:
+                self.best_val_map = val_map
+                self.patience_counter = 0
+
+                # Save best checkpoint
+                self.save_checkpoint('best_model.pth')
+                print(f"\n✓ New best model saved! mAP@0.5 = {val_map:.4f}")
+            else:
+                self.patience_counter += 1
+                print(f"\nNo improvement. Patience: {self.patience_counter}/{patience}")
+
+                if self.patience_counter >= patience:
+                    print("\n✗ Early stopping triggered")
+                    break
+
+            # Save periodic checkpoint
+            if (epoch + 1) % 5 == 0:
+                self.save_checkpoint(f'checkpoint_epoch_{epoch+1}.pth')
+
+            # Step scheduler
+            self.scheduler.step()
+
+        print("\n" + "="*60)
+        print("TRAINING COMPLETE")
+        print("="*60)
+        print(f"Best validation mAP@0.5: {self.best_val_map:.4f}")
+
+        self.writer.close()
+
+    def save_checkpoint(self, filename: str):
+        """Save model checkpoint"""
+        checkpoint_path = os.path.join(self.checkpoint_dir, filename)
+
+        torch.save({
+            'epoch': self.epoch,
+            'model_state_dict': self.model.state_dict(),
+            'optimizer_state_dict': self.optimizer.state_dict(),
+            'scheduler_state_dict': self.scheduler.state_dict(),
+            'best_val_map': self.best_val_map,
+            'global_step': self.global_step
+        }, checkpoint_path)
+
+    def load_checkpoint(self, filename: str):
+        """Load model checkpoint"""
+        checkpoint_path = os.path.join(self.checkpoint_dir, filename)
+
+        if not os.path.exists(checkpoint_path):
+            print(f"Checkpoint not found: {checkpoint_path}")
+            return
+
+        checkpoint = torch.load(checkpoint_path, map_location=self.device)
+
+        self.model.load_state_dict(checkpoint['model_state_dict'])
+        self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+        self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+        self.epoch = checkpoint['epoch']
+        self.best_val_map = checkpoint['best_val_map']
+        self.global_step = checkpoint['global_step']
+
+        print(f"✓ Loaded checkpoint from epoch {self.epoch}")
+
+
+def main():
+    """Main training function"""
+    print("Loading data...")
+
+    # Load data
+    data = load_training_data(verify_files=False, verify_specs=False)
+
+    if len(data) < 10:
+        print(f"ERROR: Not enough data ({len(data)} videos). Need at least 10.")
+        return
+
+    # Create splits
+    train_data, val_data, test_data = create_splits(data)
+
+    print(f"\nCreating datasets...")
+    print(f"  Train: {len(train_data)} videos")
+    print(f"  Val: {len(val_data)} videos")
+    print(f"  Test: {len(test_data)} videos")
+
+    # Create datasets
+    train_dataset = DJHighlightDataset(
+        train_data,
+        segment_duration=180,
+        segment_overlap=60,
+        augment=True,
+        cache_features=True,
+        cache_dir='cache/train'
+    )
+
+    val_dataset = DJHighlightDataset(
+        val_data,
+        segment_duration=180,
+        segment_overlap=60,
+        augment=False,
+        cache_features=True,
+        cache_dir='cache/val'
+    )
+
+    # Create data loaders
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=4,
+        shuffle=True,
+        num_workers=4,
+        collate_fn=collate_fn,
+        pin_memory=True
+    )
+
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=4,
+        shuffle=False,
+        num_workers=4,
+        collate_fn=collate_fn,
+        pin_memory=True
+    )
+
+    # Create model
+    print("\nInitializing model...")
+    model = DJHighlightModel(
+        video_dim=768,
+        audio_dim=128,
+        fusion_dim=512,
+        num_queries=10,
+        use_video_encoder=True
+    )
+
+    # Count parameters
+    num_params = sum(p.numel() for p in model.parameters())
+    print(f"Model parameters: {num_params:,}")
+
+    # Create trainer
+    trainer = Trainer(
+        model=model,
+        train_loader=train_loader,
+        val_loader=val_loader,
+        lr=1e-4,
+        weight_decay=1e-4,
+        device='cuda' if torch.cuda.is_available() else 'cpu',
+        use_amp=True,
+        log_dir='logs',
+        checkpoint_dir='checkpoints'
+    )
+
+    # Train
+    trainer.train(num_epochs=50, patience=10)
+
+
+if __name__ == '__main__':
+    main()
