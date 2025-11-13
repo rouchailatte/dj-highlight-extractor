@@ -6,7 +6,7 @@ DETR-style decoder with learnable queries for moment detection
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Dict, Tuple
+from typing import Dict, Tuple, List
 
 
 class DetectionHead(nn.Module):
@@ -64,11 +64,11 @@ class DetectionHead(nn.Module):
             nn.Softplus()  # Ensure positive width
         )
 
+        # Saliency head outputs logits (no Sigmoid). Use Sigmoid only at eval time.
         self.saliency_head = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim),
             nn.ReLU(),
-            nn.Linear(hidden_dim, 1),
-            nn.Sigmoid()  # Output [0, 1]
+            nn.Linear(hidden_dim, 1)
         )
 
         # Additional classification head (highlight vs background)
@@ -85,9 +85,9 @@ class DetectionHead(nn.Module):
 
         Returns:
             dict: Predictions with keys:
-                - centers: [B, num_queries] predicted centers (in seconds)
-                - widths: [B, num_queries] predicted widths (in seconds)
-                - confidences: [B, num_queries] saliency scores [0, 1]
+                - centers: [B, num_queries] predicted centers (in frames 0..T)
+                - widths: [B, num_queries] predicted widths (in frames)
+                - confidences: [B, num_queries] saliency logits (apply Sigmoid for probs)
                 - class_logits: [B, num_queries, 2] classification logits
         """
         B, T, D = fused_feats.shape
@@ -101,7 +101,7 @@ class DetectionHead(nn.Module):
         # Predict center, width, saliency
         centers = self.center_head(decoded).squeeze(-1)       # [B, num_queries]
         widths = self.width_head(decoded).squeeze(-1)         # [B, num_queries]
-        confidences = self.saliency_head(decoded).squeeze(-1) # [B, num_queries]
+        confidences = self.saliency_head(decoded).squeeze(-1) # [B, num_queries] logits
         class_logits = self.class_head(decoded)               # [B, num_queries, 2]
 
         # Post-process centers (apply sigmoid and scale to segment duration)
@@ -189,10 +189,10 @@ def compute_width_prior_loss(pred_widths: torch.Tensor,
 def focal_loss(inputs: torch.Tensor, targets: torch.Tensor,
                alpha: float = 0.25, gamma: float = 2.0) -> torch.Tensor:
     """
-    Focal loss for addressing class imbalance
+    Focal loss for addressing class imbalance (logits version, autocast-safe)
 
     Args:
-        inputs: [N] predicted probabilities [0, 1]
+        inputs: [N] logits (pre-sigmoid)
         targets: [N] target labels [0, 1]
         alpha: Weighting factor (default 0.25)
         gamma: Focusing parameter (default 2.0)
@@ -200,10 +200,11 @@ def focal_loss(inputs: torch.Tensor, targets: torch.Tensor,
     Returns:
         torch.Tensor: Focal loss (scalar)
     """
-    bce = F.binary_cross_entropy(inputs, targets, reduction='none')
-    pt = torch.exp(-bce)
-    focal = alpha * (1 - pt) ** gamma * bce
-
+    # BCE with logits is numerically stable and autocast-safe
+    bce = F.binary_cross_entropy_with_logits(inputs, targets, reduction='none')
+    p = torch.sigmoid(inputs)
+    p_t = p * targets + (1 - p) * (1 - targets)
+    focal = alpha * (1 - p_t).pow(gamma) * bce
     return focal.mean()
 
 
@@ -211,102 +212,177 @@ def compute_detection_loss(
     predictions: Dict[str, torch.Tensor],
     targets: Dict[str, torch.Tensor],
     segment_duration: float = 180.0,
-    lambda_loc: float = 2.0,
+    fps: float = 2.0,
+    lambda_center: float = 2.0,
+    lambda_width: float = 1.0,
     lambda_saliency: float = 1.0,
     lambda_giou: float = 1.0,
-    lambda_width_prior: float = 0.3,
-    lambda_class: float = 1.0
+    lambda_width_prior: float = 0.1,
+    match_metric: str = 'iou'
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """
-    Compute total detection loss with all components
+    Compute total detection loss with all components.
+
+    All regression losses are computed in seconds (not frames) to
+    match the target annotation units and evaluation metrics.
 
     Args:
         predictions: Model predictions dict
         targets: Ground truth targets dict (list of dicts for batch)
-        segment_duration: Segment duration in seconds (for normalization)
+        segment_duration: Segment duration in seconds
+        fps: Frames per second used for video features (frames → seconds)
         lambda_*: Loss weights
 
     Returns:
         tuple: (total_loss, loss_dict)
     """
-    # Handle batched targets
-    if isinstance(targets, list):
-        # Flatten batch of targets
-        all_pred_centers = []
-        all_pred_widths = []
-        all_pred_confidences = []
-        all_gt_centers = []
-        all_gt_widths = []
-        all_gt_labels = []
+    # Helper to compute pairwise IoU between predicted (centers,widths in sec) and GT
+    def pairwise_iou_1d(pred_c: torch.Tensor, pred_w: torch.Tensor,
+                        gt_c: torch.Tensor, gt_w: torch.Tensor) -> torch.Tensor:
+        # pred_c [P], pred_w [P], gt_c [G], gt_w [G]
+        ps = pred_c.unsqueeze(1) - pred_w.unsqueeze(1) / 2
+        pe = pred_c.unsqueeze(1) + pred_w.unsqueeze(1) / 2
+        gs = gt_c.unsqueeze(0) - gt_w.unsqueeze(0) / 2
+        ge = gt_c.unsqueeze(0) + gt_w.unsqueeze(0) / 2
+        inter_s = torch.maximum(ps, gs)
+        inter_e = torch.minimum(pe, ge)
+        inter = torch.clamp(inter_e - inter_s, min=0)
+        union = (pe - ps) + (ge - gs) - inter
+        return inter / (union + 1e-6)
 
-        batch_size = predictions['centers'].size(0)
-        num_queries = predictions['centers'].size(1)
+    assert isinstance(targets, list), "Targets must be a list of per-sample dicts"
 
-        for i, target in enumerate(targets):
-            num_gt = target['num_highlights']
+    batch_size = predictions['centers'].size(0)
+    num_queries = predictions['centers'].size(1)
 
-            if num_gt > 0:
-                # Normalize ground truth to frame units
-                gt_centers_norm = target['centers'] * (predictions['centers'].size(1) / segment_duration)
-                gt_widths_norm = target['widths'] * (predictions['centers'].size(1) / segment_duration)
+    pos_pred_c_sec: List[torch.Tensor] = []
+    pos_pred_w_sec: List[torch.Tensor] = []
+    pos_pred_conf: List[torch.Tensor] = []
+    pos_gt_c: List[torch.Tensor] = []
+    pos_gt_w: List[torch.Tensor] = []
+    pos_gt_labels: List[torch.Tensor] = []
+    neg_conf: List[torch.Tensor] = []
 
-                # Match predictions to ground truths (simple: use first N queries)
-                for j in range(min(num_gt, num_queries)):
-                    all_pred_centers.append(predictions['centers'][i, j])
-                    all_pred_widths.append(predictions['widths'][i, j])
-                    all_pred_confidences.append(predictions['confidences'][i, j])
+    for i in range(batch_size):
+        centers_frames = predictions['centers'][i]  # [Q]
+        widths_frames = predictions['widths'][i]    # [Q]
+        conf_logits = predictions['confidences'][i] # [Q]
 
-                    all_gt_centers.append(gt_centers_norm[j] if j < num_gt else gt_centers_norm[0])
-                    all_gt_widths.append(gt_widths_norm[j] if j < num_gt else gt_widths_norm[0])
-                    all_gt_labels.append(target['labels'][j] if j < num_gt else 0.0)
+        # Convert to seconds
+        centers_sec = centers_frames / fps
+        widths_sec = widths_frames / fps
 
-        if len(all_pred_centers) == 0:
-            # No positive samples in batch
-            return torch.tensor(0.0, device=predictions['centers'].device), {'total': 0.0}
+        tgt = targets[i]
+        num_gt = int(tgt['num_highlights'])
+        if num_gt <= 0:
+            # No positives in this sample: treat all queries as negatives for saliency
+            neg_conf.append(conf_logits)
+            continue
 
-        pred_centers = torch.stack(all_pred_centers)
-        pred_widths = torch.stack(all_pred_widths)
-        pred_confidences = torch.stack(all_pred_confidences)
-        gt_centers = torch.stack(all_gt_centers)
-        gt_widths = torch.stack(all_gt_widths)
-        gt_labels = torch.stack(all_gt_labels)
+        gt_centers = tgt['centers'].to(device=centers_sec.device, dtype=centers_sec.dtype)
+        gt_widths = tgt['widths'].to(device=centers_sec.device, dtype=centers_sec.dtype)
+        gt_labels = tgt['labels'].to(device=centers_sec.device, dtype=centers_sec.dtype)
+
+        # Pairwise matching matrix [Q, G]
+        if match_metric == 'center':
+            # Negative absolute center distance as similarity
+            # Larger is better (closer centers)
+            mat = -torch.cdist(centers_sec.unsqueeze(1), gt_centers.unsqueeze(1), p=1).squeeze(1)
+        else:
+            mat = pairwise_iou_1d(centers_sec, widths_sec, gt_centers, gt_widths)
+
+        # Greedy matching by IoU
+        matched_q = set()
+        matched_g = set()
+        # We will select up to min(Q, G) matches
+        for _ in range(min(num_queries, num_gt)):
+            # Mask out already matched rows/cols
+            mask = mat.clone()
+            if matched_q:
+                idx = torch.tensor(list(matched_q), device=mask.device)
+                mask[idx, :] = -1.0
+            if matched_g:
+                idx = torch.tensor(list(matched_g), device=mask.device)
+                mask[:, idx] = -1.0
+
+            # Find best remaining pair
+            max_val, flat_idx = torch.max(mask.view(-1), dim=0)
+            if max_val.item() < 0:
+                break
+            q = (flat_idx // num_gt).item()
+            g = (flat_idx % num_gt).item()
+            if q in matched_q or g in matched_g:
+                continue
+            matched_q.add(q)
+            matched_g.add(g)
+
+            pos_pred_c_sec.append(centers_sec[q])
+            pos_pred_w_sec.append(widths_sec[q])
+            pos_pred_conf.append(conf_logits[q])
+            pos_gt_c.append(gt_centers[g])
+            pos_gt_w.append(gt_widths[g])
+            pos_gt_labels.append(gt_labels[g])
+
+        # Unmatched queries in positive sample → negatives for saliency
+        all_q_idx = set(range(num_queries))
+        um_idx = list(all_q_idx - matched_q)
+        if len(um_idx) > 0:
+            neg_conf.append(conf_logits[torch.tensor(um_idx, device=conf_logits.device)])
+
+    # Aggregate positives
+    if len(pos_pred_c_sec) == 0:
+        # Entire batch has no positives → background loss on all queries
+        conf = predictions['confidences'].reshape(-1)
+        bg = torch.zeros_like(conf, device=conf.device, dtype=conf.dtype)
+        loss_neg = focal_loss(conf, bg)
+        total_loss = lambda_saliency * loss_neg
+        loss_dict = {
+            'total': total_loss.item(),
+            'localization': 0.0,
+            'saliency': loss_neg.item(),
+            'giou': 0.0,
+            'width_prior': 0.0
+        }
+        return total_loss, loss_dict
+
+    pred_c_sec = torch.stack(pos_pred_c_sec)
+    pred_w_sec = torch.stack(pos_pred_w_sec)
+    pred_conf = torch.stack(pos_pred_conf)
+    gt_c = torch.stack(pos_gt_c)
+    gt_w = torch.stack(pos_gt_w)
+    gt_lbl = torch.stack(pos_gt_labels)
+
+    # Localization losses (seconds)
+    loss_center = F.l1_loss(pred_c_sec, gt_c)
+    loss_width = F.l1_loss(pred_w_sec, gt_w)
+    loss_loc = lambda_center * loss_center + lambda_width * loss_width
+
+    # GIoU loss on matched pairs
+    loss_giou = compute_giou_loss(pred_c_sec, pred_w_sec, gt_c, gt_w)
+
+    # Width prior on matched widths (seconds)
+    loss_width_prior = compute_width_prior_loss(pred_w_sec, target_width=60.0, sigma=5.0)
+
+    # Saliency: positives
+    loss_sal_pos = focal_loss(pred_conf, gt_lbl)
+
+    # Saliency: negatives (unmatched queries)
+    if len(neg_conf) > 0:
+        neg = torch.cat(neg_conf)
+        zeros = torch.zeros_like(neg, device=neg.device, dtype=neg.dtype)
+        loss_sal_neg = focal_loss(neg, zeros)
+        loss_saliency = lambda_saliency * (loss_sal_pos + loss_sal_neg)
+        sal_log = (loss_sal_pos + loss_sal_neg).item()
     else:
-        # Single target
-        pred_centers = predictions['centers'].flatten()
-        pred_widths = predictions['widths'].flatten()
-        pred_confidences = predictions['confidences'].flatten()
-        gt_centers = targets['centers']
-        gt_widths = targets['widths']
-        gt_labels = targets['labels']
+        loss_saliency = lambda_saliency * loss_sal_pos
+        sal_log = loss_sal_pos.item()
 
-    # L1 localization loss
-    loss_loc = F.l1_loss(pred_centers, gt_centers) + F.l1_loss(pred_widths, gt_widths)
-
-    # Saliency loss (focal loss)
-    loss_saliency = focal_loss(pred_confidences, gt_labels)
-
-    # GIoU loss
-    loss_giou = compute_giou_loss(pred_centers, pred_widths, gt_centers, gt_widths)
-
-    # Width prior loss (convert back to seconds)
-    pred_widths_sec = pred_widths * (segment_duration / predictions['centers'].size(1))
-    loss_width_prior = compute_width_prior_loss(pred_widths_sec, target_width=60.0, sigma=5.0)
-
-    # Classification loss (optional, for background vs highlight)
-    # Skipping for now as we focus on saliency
-
-    # Total loss
-    total_loss = (
-        lambda_loc * loss_loc +
-        lambda_saliency * loss_saliency +
-        lambda_giou * loss_giou +
-        lambda_width_prior * loss_width_prior
-    )
+    total_loss = loss_loc + loss_saliency + lambda_giou * loss_giou + lambda_width_prior * loss_width_prior
 
     loss_dict = {
         'total': total_loss.item(),
         'localization': loss_loc.item(),
-        'saliency': loss_saliency.item(),
+        'saliency': sal_log,
         'giou': loss_giou.item(),
         'width_prior': loss_width_prior.item()
     }

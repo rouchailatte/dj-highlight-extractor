@@ -235,18 +235,23 @@ def evaluate_batch(
     batch_size = predictions['centers'].size(0)
 
     all_metrics = {
+        'mAP@0.3': [],
         'mAP@0.5': [],
         'mAP@0.7': [],
+        'Recall@1': [],
         'Recall@5': [],
-        'Duration_MAE': []
+        'Duration_MAE': [],
+        'Center_MAE': []
     }
 
     for i in range(batch_size):
         # Convert predictions to dict format
+        # Convert confidences (logits) to probabilities for evaluation
+        conf_probs = torch.sigmoid(predictions['confidences'][i])
         preds = predictions_to_dict_format(
             predictions['centers'][i],
             predictions['widths'][i],
-            predictions['confidences'][i],
+            conf_probs,
             segment_duration=segment_duration,
             fps=fps
         )
@@ -264,14 +269,28 @@ def evaluate_batch(
             })
 
         # Calculate metrics
-        map_scores = calculate_map(preds, gts, iou_thresholds=[0.5, 0.7])
+        map_scores_3_5_7 = calculate_map(preds, gts, iou_thresholds=[0.3, 0.5, 0.7])
+        recall_1 = calculate_recall_at_k(preds, gts, k=1, iou_threshold=0.5)
         recall_5 = calculate_recall_at_k(preds, gts, k=5, iou_threshold=0.5)
         duration_mae = calculate_duration_mae(preds, gts)
 
-        all_metrics['mAP@0.5'].append(map_scores['mAP@0.5'])
-        all_metrics['mAP@0.7'].append(map_scores['mAP@0.7'])
+        # Center MAE: for each GT, take closest predicted center
+        center_errors = []
+        for gt in gts:
+            gt_center = (gt['start'] + gt['end']) / 2.0
+            if len(preds) == 0:
+                continue
+            best = min(abs(p['center'] - gt_center) for p in preds)
+            center_errors.append(best)
+        center_mae = float(np.mean(center_errors)) if center_errors else 0.0
+
+        all_metrics['mAP@0.3'].append(map_scores_3_5_7['mAP@0.3'])
+        all_metrics['mAP@0.5'].append(map_scores_3_5_7['mAP@0.5'])
+        all_metrics['mAP@0.7'].append(map_scores_3_5_7['mAP@0.7'])
+        all_metrics['Recall@1'].append(recall_1)
         all_metrics['Recall@5'].append(recall_5)
         all_metrics['Duration_MAE'].append(duration_mae)
+        all_metrics['Center_MAE'].append(center_mae)
 
     # Average across batch
     results = {}
