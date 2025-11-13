@@ -361,20 +361,22 @@ def main():
     # Create data loaders
     train_loader = DataLoader(
         train_dataset,
-        batch_size=4,
+        batch_size=2,  # Reduced for 12GB VRAM with 3D CNN
         shuffle=True,
-        num_workers=4,
+        num_workers=4,  # Parallel data loading with pre-cached features
         collate_fn=collate_fn,
-        pin_memory=True
+        pin_memory=True,
+        persistent_workers=True  # Keep workers alive between epochs
     )
 
     val_loader = DataLoader(
         val_dataset,
-        batch_size=4,
+        batch_size=2,  # Reduced for 12GB VRAM with 3D CNN
         shuffle=False,
-        num_workers=4,
+        num_workers=4,  # Parallel data loading with pre-cached features
         collate_fn=collate_fn,
-        pin_memory=True
+        pin_memory=True,
+        persistent_workers=True  # Keep workers alive between epochs
     )
 
     # Create model

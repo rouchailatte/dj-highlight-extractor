@@ -168,6 +168,11 @@ class DJHighlightDataset(Dataset):
             expected_frames = int(self.segment_duration * self.target_video_fps)
             actual_frames = frames_norm.shape[0]
 
+            # Check if frames are empty
+            if actual_frames == 0:
+                print(f"WARNING: Empty video frames for {video_path}, returning zeros")
+                return np.zeros((expected_frames, *self.video_size, 3), dtype=np.float32)
+
             if actual_frames < expected_frames:
                 # Pad with last frame
                 padding = np.repeat(
@@ -282,8 +287,17 @@ class DJHighlightDataset(Dataset):
         video_cache = self._get_cache_path(idx, 'video')
         audio_cache = self._get_cache_path(idx, 'audio')
 
+        # Expected shapes
+        expected_video_frames = int(self.segment_duration * self.target_video_fps)
+        expected_audio_frames = int(self.segment_duration * self.target_audio_fps)
+
         if video_cache and os.path.exists(video_cache):
             video_feats = np.load(video_cache)
+            # Validate shape - re-extract if invalid
+            if video_feats.shape[0] != expected_video_frames:
+                print(f"WARNING: Cached video has wrong shape {video_feats.shape}, re-extracting...")
+                video_feats = self._load_video_features(segment)
+                np.save(video_cache, video_feats)
         else:
             video_feats = self._load_video_features(segment)
             if video_cache:
@@ -291,6 +305,11 @@ class DJHighlightDataset(Dataset):
 
         if audio_cache and os.path.exists(audio_cache):
             audio_feats = np.load(audio_cache)
+            # Validate shape - re-extract if invalid
+            if audio_feats.shape[0] != expected_audio_frames:
+                print(f"WARNING: Cached audio has wrong shape {audio_feats.shape}, re-extracting...")
+                audio_feats = self._load_audio_features(segment)
+                np.save(audio_cache, audio_feats)
         else:
             audio_feats = self._load_audio_features(segment)
             if audio_cache:

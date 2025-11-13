@@ -219,7 +219,7 @@ class HighlightExtractor:
                 # Post-process predictions
                 centers = predictions['centers'][0].cpu().numpy()
                 widths = predictions['widths'][0].cpu().numpy()
-                confidences = predictions['confidences'][0].cpu().numpy()
+                confidences = torch.sigmoid(predictions['confidences'][0]).cpu().numpy()  # Apply sigmoid to logits
 
                 # Convert to seconds (predictions are in frame units)
                 fps = video_feats.shape[0] / segment_dur

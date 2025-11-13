@@ -12,7 +12,7 @@ from typing import List, Dict, Tuple
 
 # Setup Django
 sys.path.append('/home/yb/Documents/byyb')
-os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'byyb.settings.base')
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'byyb.settings')
 django.setup()
 
 from booking.models import ProcessedVideo, HighlightSnippet, Performance
