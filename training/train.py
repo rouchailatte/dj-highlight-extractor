@@ -61,12 +61,36 @@ class Trainer:
         self.device = device
         self.use_amp = use_amp
 
-        # Optimizer
-        self.optimizer = torch.optim.AdamW(
-            model.parameters(),
-            lr=lr,
-            weight_decay=weight_decay
-        )
+        # Optimizer with param groups: lower LR for backbones
+        backbone_params = []
+        head_params = []
+        if hasattr(self.model, 'named_parameters'):
+            for name, p in self.model.named_parameters():
+                if not p.requires_grad:
+                    continue
+                if name.startswith('video_encoder') or name.startswith('audio_encoder'):
+                    backbone_params.append(p)
+                else:
+                    head_params.append(p)
+        else:
+            head_params = list(self.model.parameters())
+
+        if len(backbone_params) == 0:
+            # Fallback: single group
+            self.optimizer = torch.optim.AdamW(head_params, lr=lr, weight_decay=weight_decay)
+            for pg in self.optimizer.param_groups:
+                pg['initial_lr'] = lr
+        else:
+            self.optimizer = torch.optim.AdamW(
+                [
+                    {'params': backbone_params, 'lr': lr * 0.1},
+                    {'params': head_params, 'lr': lr},
+                ],
+                weight_decay=weight_decay
+            )
+            # Record initial lr per group
+            for pg in self.optimizer.param_groups:
+                pg['initial_lr'] = pg['lr']
 
         # Learning rate scheduler (cosine annealing)
         self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -249,7 +273,9 @@ class Trainer:
         num_epochs: int = 50,
         patience: int = 10,
         min_delta: float = 0.001,
-        warmup_epochs: int = 5
+        early_stop_warmup_epochs: int = 5,
+        freeze_epochs: int = 10,
+        warmup_lr_epochs: int = 2
     ):
         """
         Train the model
@@ -270,7 +296,7 @@ class Trainer:
         print(f"Early stopping patience: {patience}")
         print("="*60)
 
-        # Stage 1: freeze backbone for warmup
+        # Stage 1: freeze backbone for stability
         if hasattr(self.model, 'freeze_backbone'):
             self.model.freeze_backbone()
 
@@ -282,9 +308,16 @@ class Trainer:
             print(f"Epoch {epoch+1}/{num_epochs}")
             print(f"{'='*60}")
 
-            # Unfreeze after warmup
-            if epoch == warmup_epochs and hasattr(self.model, 'unfreeze_all'):
+            # Unfreeze after freeze window
+            if epoch == freeze_epochs and hasattr(self.model, 'unfreeze_all'):
                 self.model.unfreeze_all()
+
+            # LR warmup (epoch-level) per param group
+            if epoch < warmup_lr_epochs:
+                for pg in self.optimizer.param_groups:
+                    base = pg.get('initial_lr', pg['lr'])
+                    warmup_lr = (1e-5) + (base - 1e-5) * float(epoch + 1) / float(warmup_lr_epochs)
+                    pg['lr'] = warmup_lr
 
             # Train
             train_metrics = self.train_epoch()
@@ -316,13 +349,13 @@ class Trainer:
             # Early stopping check
             val_map = val_metrics.get('mAP@0.5', 0.0)
 
-            if epoch < warmup_epochs:
+            if epoch < early_stop_warmup_epochs:
                 # Track best but don't count patience
                 if val_map > self.best_val_map:
                     self.best_val_map = val_map
                     self.save_checkpoint('best_model.pth')
                     print(f"\n✓ (Warmup) Best model so far! mAP@0.5 = {val_map:.4f}")
-                print(f"\nWarmup epoch {epoch+1}/{warmup_epochs} — skipping early-stopping counter")
+                print(f"\nWarmup epoch {epoch+1}/{early_stop_warmup_epochs} — skipping early-stopping counter")
             else:
                 if val_map > self.best_val_map + min_delta:
                     self.best_val_map = val_map
@@ -342,8 +375,9 @@ class Trainer:
             if (epoch + 1) % 5 == 0:
                 self.save_checkpoint(f'checkpoint_epoch_{epoch+1}.pth')
 
-            # Step scheduler
-            self.scheduler.step()
+            # Step scheduler (after LR warmup window)
+            if epoch >= warmup_lr_epochs:
+                self.scheduler.step()
 
         print("\n" + "="*60)
         print("TRAINING COMPLETE")
@@ -373,7 +407,12 @@ class Trainer:
             print(f"Checkpoint not found: {checkpoint_path}")
             return
 
-        checkpoint = torch.load(checkpoint_path, map_location=self.device)
+        # Load checkpoint (handle PyTorch 2.6+ weights_only default)
+        try:
+            checkpoint = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
+        except TypeError:
+            # Older torch without weights_only kwarg
+            checkpoint = torch.load(checkpoint_path, map_location=self.device)
 
         self.model.load_state_dict(checkpoint['model_state_dict'])
         self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
@@ -383,6 +422,28 @@ class Trainer:
         self.global_step = checkpoint['global_step']
 
         print(f"✓ Loaded checkpoint from epoch {self.epoch}")
+
+    def load_model_only(self, checkpoint_path: str, reset_best: bool = True):
+        """Load only the model weights from a checkpoint, keep new optimizer/scheduler.
+
+        Args:
+            checkpoint_path: path to checkpoint file
+            reset_best: if True, reset best_val_map to 0.0 to allow new improvements
+        """
+        if not os.path.exists(checkpoint_path):
+            print(f"Model checkpoint not found: {checkpoint_path}")
+            return
+
+        try:
+            ckpt = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
+        except TypeError:
+            ckpt = torch.load(checkpoint_path, map_location=self.device)
+        state = ckpt.get('model_state_dict', ckpt)
+        self.model.load_state_dict(state)
+        if reset_best:
+            self.best_val_map = 0.0
+            self.patience_counter = 0
+        print(f"✓ Loaded model weights from: {checkpoint_path}")
 
 
 def main():
@@ -395,6 +456,11 @@ def main():
     parser.add_argument('--max-train-batches', type=int, default=None, help='Max train batches per epoch in debug mode')
     parser.add_argument('--max-val-batches', type=int, default=None, help='Max val batches per epoch in debug mode')
     parser.add_argument('--num-workers', type=int, default=None, help='DataLoader workers (override)')
+    parser.add_argument('--resume-model', type=str, default=None, help='Path to checkpoint to load model weights from')
+    parser.add_argument('--patience', type=int, default=10, help='Early stopping patience')
+    parser.add_argument('--freeze-epochs', type=int, default=10, help='Epochs to keep backbone frozen')
+    parser.add_argument('--warmup-lr-epochs', type=int, default=2, help='LR warmup epochs')
+    parser.add_argument('--earlystop-warmup', type=int, default=5, help='Epochs to skip early-stop counting')
     args = parser.parse_args()
 
     print("Loading data...")
@@ -428,7 +494,8 @@ def main():
         segment_overlap=60,
         augment=True,
         cache_features=True,
-        cache_dir='cache/train'
+        cache_dir='cache/train',
+        center_crop_video=True
     )
 
     val_dataset = DJHighlightDataset(
@@ -437,7 +504,8 @@ def main():
         segment_overlap=60,
         augment=False,
         cache_features=True,
-        cache_dir='cache/val'
+        cache_dir='cache/val',
+        center_crop_video=True
     )
 
     # Create data loaders
@@ -494,9 +562,19 @@ def main():
         max_val_batches=(args.max_val_batches if args.debug_small else None)
     )
 
+    # Optionally resume model weights
+    if args.resume_model:
+        trainer.load_model_only(args.resume_model, reset_best=True)
+
     # Train
     debug_epochs = 2 if args.debug_small and args.epochs is None else args.epochs
-    trainer.train(num_epochs=(debug_epochs if debug_epochs is not None else 50), patience=10, warmup_epochs=5)
+    trainer.train(
+        num_epochs=(debug_epochs if debug_epochs is not None else 50),
+        patience=args.patience,
+        early_stop_warmup_epochs=args.earlystop_warmup,
+        freeze_epochs=args.freeze_epochs,
+        warmup_lr_epochs=args.warmup_lr_epochs,
+    )
 
 
 if __name__ == '__main__':

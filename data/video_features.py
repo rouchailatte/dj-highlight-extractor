@@ -16,7 +16,8 @@ def extract_frames_opencv(
     target_fps: float = 2.0,
     resize: Optional[tuple] = (224, 224),
     start_sec: Optional[float] = None,
-    end_sec: Optional[float] = None
+    end_sec: Optional[float] = None,
+    center_crop: bool = True
 ) -> np.ndarray:
     """
     Extract video frames using OpenCV
@@ -70,6 +71,12 @@ def extract_frames_opencv(
         # Extract every Nth frame
         if (current_frame - start_frame) % frame_skip == 0:
             # Resize if requested
+            if center_crop:
+                h, w = frame.shape[:2]
+                side = min(h, w)
+                x = (w - side) // 2
+                y = (h - side) // 2
+                frame = frame[y:y+side, x:x+side]
             if resize is not None:
                 frame = cv2.resize(frame, resize)
 
@@ -92,7 +99,8 @@ def extract_frames_ffmpeg(
     target_fps: float = 2.0,
     resize: Optional[tuple] = (224, 224),
     start_sec: Optional[float] = None,
-    duration_sec: Optional[float] = None
+    duration_sec: Optional[float] = None,
+    center_crop: bool = True
 ) -> np.ndarray:
     """
     Extract video frames using ffmpeg (faster than OpenCV)
@@ -122,6 +130,10 @@ def extract_frames_ffmpeg(
 
     # Frame rate filter
     vf_filters = [f'fps={target_fps}']
+
+    # Center crop to square before resize
+    if center_crop:
+        vf_filters.append('crop=ih:ih:(iw-ih)/2:(ih-ih)/2')
 
     # Resize filter
     if resize is not None:
@@ -218,7 +230,8 @@ def extract_segment_features(
     segment_duration: float,
     target_fps: float = 2.0,
     resize: tuple = (224, 224),
-    method: str = 'ffmpeg'
+    method: str = 'ffmpeg',
+    center_crop: bool = True
 ) -> np.ndarray:
     """
     Extract features from a video segment
@@ -240,7 +253,8 @@ def extract_segment_features(
             target_fps=target_fps,
             resize=resize,
             start_sec=segment_start,
-            duration_sec=segment_duration
+            duration_sec=segment_duration,
+            center_crop=center_crop
         )
     else:
         frames = extract_frames_opencv(
@@ -248,7 +262,8 @@ def extract_segment_features(
             target_fps=target_fps,
             resize=resize,
             start_sec=segment_start,
-            end_sec=segment_start + segment_duration
+            end_sec=segment_start + segment_duration,
+            center_crop=center_crop
         )
 
     return frames

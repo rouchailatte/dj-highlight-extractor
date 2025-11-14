@@ -27,7 +27,8 @@ class DJHighlightDataset(Dataset):
         audio_dim: int = 128,
         augment: bool = False,
         cache_features: bool = False,
-        cache_dir: Optional[str] = None
+        cache_dir: Optional[str] = None,
+        center_crop_video: bool = True
     ):
         """
         Args:
@@ -52,6 +53,7 @@ class DJHighlightDataset(Dataset):
         self.augment = augment
         self.cache_features = cache_features
         self.cache_dir = cache_dir
+        self.center_crop = center_crop_video
 
         if cache_features and cache_dir:
             os.makedirs(cache_dir, exist_ok=True)
@@ -158,7 +160,8 @@ class DJHighlightDataset(Dataset):
                 segment_duration=duration,
                 target_fps=self.target_video_fps,
                 resize=self.video_size,
-                method='ffmpeg'
+                method='ffmpeg',
+                center_crop=self.center_crop
             )
 
             # Normalize to [0, 1]

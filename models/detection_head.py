@@ -7,6 +7,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from typing import Dict, Tuple, List
+try:
+    from scipy.optimize import linear_sum_assignment  # type: ignore
+except Exception:
+    linear_sum_assignment = None
 
 
 class DetectionHead(nn.Module):
@@ -187,7 +191,8 @@ def compute_width_prior_loss(pred_widths: torch.Tensor,
 
 
 def focal_loss(inputs: torch.Tensor, targets: torch.Tensor,
-               alpha: float = 0.25, gamma: float = 2.0) -> torch.Tensor:
+               alpha: float = 0.25, gamma: float = 2.0,
+               reduction: str = 'mean') -> torch.Tensor:
     """
     Focal loss for addressing class imbalance (logits version, autocast-safe)
 
@@ -205,7 +210,12 @@ def focal_loss(inputs: torch.Tensor, targets: torch.Tensor,
     p = torch.sigmoid(inputs)
     p_t = p * targets + (1 - p) * (1 - targets)
     focal = alpha * (1 - p_t).pow(gamma) * bce
-    return focal.mean()
+    if reduction == 'none':
+        return focal
+    elif reduction == 'sum':
+        return focal.sum()
+    else:
+        return focal.mean()
 
 
 def compute_detection_loss(
@@ -218,7 +228,8 @@ def compute_detection_loss(
     lambda_saliency: float = 1.0,
     lambda_giou: float = 1.0,
     lambda_width_prior: float = 0.1,
-    match_metric: str = 'iou'
+    match_metric: str = 'iou',
+    ignore_window_sec: float = 30.0
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """
     Compute total detection loss with all components.
@@ -283,51 +294,71 @@ def compute_detection_loss(
         gt_widths = tgt['widths'].to(device=centers_sec.device, dtype=centers_sec.dtype)
         gt_labels = tgt['labels'].to(device=centers_sec.device, dtype=centers_sec.dtype)
 
-        # Pairwise matching matrix [Q, G]
+        # Build matching cost matrix [Q, G] (lower is better)
         if match_metric == 'center':
-            # Negative absolute center distance as similarity
-            # Larger is better (closer centers)
-            mat = -torch.cdist(centers_sec.unsqueeze(1), gt_centers.unsqueeze(1), p=1).squeeze(1)
+            center_dist = torch.cdist(centers_sec.view(-1, 1), gt_centers.view(-1, 1), p=1)
+            width_dist = torch.cdist(widths_sec.view(-1, 1), gt_widths.view(-1, 1), p=1)
+            cost = (center_dist / 60.0) + 0.1 * (width_dist / 60.0)
         else:
-            mat = pairwise_iou_1d(centers_sec, widths_sec, gt_centers, gt_widths)
+            iou_mat = pairwise_iou_1d(centers_sec, widths_sec, gt_centers, gt_widths)
+            center_dist = torch.cdist(centers_sec.view(-1, 1), gt_centers.view(-1, 1), p=1)
+            width_dist = torch.cdist(widths_sec.view(-1, 1), gt_widths.view(-1, 1), p=1)
+            cost = (1.0 - iou_mat) + 0.2 * (center_dist / 60.0) + 0.1 * (width_dist / 60.0)
 
-        # Greedy matching by IoU
+        # Hungarian matching when available; fallback to greedy on cost
         matched_q = set()
         matched_g = set()
-        # We will select up to min(Q, G) matches
-        for _ in range(min(num_queries, num_gt)):
-            # Mask out already matched rows/cols
-            mask = mat.clone()
-            if matched_q:
-                idx = torch.tensor(list(matched_q), device=mask.device)
-                mask[idx, :] = -1.0
-            if matched_g:
-                idx = torch.tensor(list(matched_g), device=mask.device)
-                mask[:, idx] = -1.0
-
-            # Find best remaining pair
-            max_val, flat_idx = torch.max(mask.view(-1), dim=0)
-            if max_val.item() < 0:
-                break
-            q = (flat_idx // num_gt).item()
-            g = (flat_idx % num_gt).item()
-            if q in matched_q or g in matched_g:
-                continue
-            matched_q.add(q)
-            matched_g.add(g)
-
-            pos_pred_c_sec.append(centers_sec[q])
-            pos_pred_w_sec.append(widths_sec[q])
-            pos_pred_conf.append(conf_logits[q])
-            pos_gt_c.append(gt_centers[g])
-            pos_gt_w.append(gt_widths[g])
-            pos_gt_labels.append(gt_labels[g])
+        if linear_sum_assignment is not None:
+            c_np = cost.detach().cpu().numpy()
+            row_ind, col_ind = linear_sum_assignment(c_np)
+            for q_i, g_i in zip(row_ind, col_ind):
+                q_i = int(q_i); g_i = int(g_i)
+                if q_i in matched_q or g_i in matched_g:
+                    continue
+                matched_q.add(q_i)
+                matched_g.add(g_i)
+                pos_pred_c_sec.append(centers_sec[q_i])
+                pos_pred_w_sec.append(widths_sec[q_i])
+                pos_pred_conf.append(conf_logits[q_i])
+                pos_gt_c.append(gt_centers[g_i])
+                pos_gt_w.append(gt_widths[g_i])
+                pos_gt_labels.append(gt_labels[g_i])
+        else:
+            for _ in range(min(num_queries, num_gt)):
+                mask = cost.clone()
+                if matched_q:
+                    idx = torch.tensor(list(matched_q), device=mask.device)
+                    mask[idx, :] = float('inf')
+                if matched_g:
+                    idx = torch.tensor(list(matched_g), device=mask.device)
+                    mask[:, idx] = float('inf')
+                min_val, flat_idx = torch.min(mask.view(-1), dim=0)
+                if not torch.isfinite(min_val):
+                    break
+                q = (flat_idx // num_gt).item()
+                g = (flat_idx % num_gt).item()
+                if q in matched_q or g in matched_g:
+                    continue
+                matched_q.add(q)
+                matched_g.add(g)
+                pos_pred_c_sec.append(centers_sec[q])
+                pos_pred_w_sec.append(widths_sec[q])
+                pos_pred_conf.append(conf_logits[q])
+                pos_gt_c.append(gt_centers[g])
+                pos_gt_w.append(gt_widths[g])
+                pos_gt_labels.append(gt_labels[g])
 
         # Unmatched queries in positive sample → negatives for saliency
         all_q_idx = set(range(num_queries))
         um_idx = list(all_q_idx - matched_q)
         if len(um_idx) > 0:
-            neg_conf.append(conf_logits[torch.tensor(um_idx, device=conf_logits.device)])
+            um_idx_t = torch.tensor(um_idx, device=conf_logits.device)
+            um_centers = centers_sec[um_idx_t]
+            # Compute distance to nearest GT center; ignore near-positives
+            dists = torch.cdist(um_centers.unsqueeze(1), gt_centers.unsqueeze(1), p=1).min(dim=1).values
+            keep_mask = dists > ignore_window_sec
+            if torch.any(keep_mask):
+                neg_conf.append(conf_logits[um_idx_t[keep_mask]])
 
     # Aggregate positives
     if len(pos_pred_c_sec) == 0:
@@ -352,9 +383,20 @@ def compute_detection_loss(
     gt_w = torch.stack(pos_gt_w)
     gt_lbl = torch.stack(pos_gt_labels)
 
-    # Localization losses (seconds)
-    loss_center = F.l1_loss(pred_c_sec, gt_c)
-    loss_width = F.l1_loss(pred_w_sec, gt_w)
+    # Localization losses (seconds) with IoU-based weights
+    ps = pred_c_sec - pred_w_sec / 2
+    pe = pred_c_sec + pred_w_sec / 2
+    gs = gt_c - gt_w / 2
+    ge = gt_c + gt_w / 2
+    inter = torch.clamp(torch.minimum(pe, ge) - torch.maximum(ps, gs), min=0)
+    union = (pe - ps) + (ge - gs) - inter
+    iou_pair = inter / (union + 1e-6)
+    pos_w = iou_pair.clamp(min=0.1).detach()
+
+    l1_center = torch.abs(pred_c_sec - gt_c)
+    l1_width = torch.abs(pred_w_sec - gt_w)
+    loss_center = (l1_center * pos_w).sum() / (pos_w.sum() + 1e-6)
+    loss_width = (l1_width * pos_w).sum() / (pos_w.sum() + 1e-6)
     loss_loc = lambda_center * loss_center + lambda_width * loss_width
 
     # GIoU loss on matched pairs
@@ -364,13 +406,21 @@ def compute_detection_loss(
     loss_width_prior = compute_width_prior_loss(pred_w_sec, target_width=60.0, sigma=5.0)
 
     # Saliency: positives
-    loss_sal_pos = focal_loss(pred_conf, gt_lbl)
+    fl_pos = focal_loss(pred_conf, gt_lbl, reduction='none')
+    loss_sal_pos = (fl_pos * pos_w).sum() / (pos_w.sum() + 1e-6)
 
     # Saliency: negatives (unmatched queries)
     if len(neg_conf) > 0:
         neg = torch.cat(neg_conf)
+        # Soft weights for negatives (distance-based)
+        # If neg_wts list is empty (all-negative batch), default to ones
+        if 'neg_wts' not in locals() or len(neg_wts) == 0:
+            wts = torch.ones_like(neg)
+        else:
+            wts = torch.cat(neg_wts)
         zeros = torch.zeros_like(neg, device=neg.device, dtype=neg.dtype)
-        loss_sal_neg = focal_loss(neg, zeros)
+        fl_neg = focal_loss(neg, zeros, reduction='none')
+        loss_sal_neg = (fl_neg * wts).sum() / (wts.sum() + 1e-6)
         loss_saliency = lambda_saliency * (loss_sal_pos + loss_sal_neg)
         sal_log = (loss_sal_pos + loss_sal_neg).item()
     else:
